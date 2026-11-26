@@ -435,7 +435,7 @@ async def analyze_conversation(
         return ConversationAnalysisResponse.model_validate(analysis)
     except Exception as exc:
         logger.warning("Database unavailable, falling back to DevStore for analysis: %s", exc)
-        return DevStore.analyze_conversation(conversation_id, current_user.id)
+        return DevStore.analyze_conversation(conversation_id, current_user.id, force_retry=force_retry)
 
 
 @router.get(

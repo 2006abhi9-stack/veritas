@@ -64,6 +64,7 @@ class AIServiceAdapter(abc.ABC):
 
 class GeminiServiceAdapter(AIServiceAdapter):
     """Production AI adapter powered by Google Gemini API via official google-genai SDK."""
+    _quota_cooldown_until: float = 0.0
 
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
         settings = get_settings()
@@ -71,10 +72,10 @@ class GeminiServiceAdapter(AIServiceAdapter):
         self.model = model or settings.GEMINI_MODEL or "gemini-3.8-flash"
         if not self.api_key:
             logger.warning("GeminiServiceAdapter initialized without GEMINI_API_KEY.")
-        # Enforce maximum 45-second socket timeout at the HTTP client level (timeout is in milliseconds: 45000 ms)
+        # Enforce 7-second socket timeout at HTTP client level (in ms) so UI never stalls 45s
         self.client = genai.Client(
             api_key=self.api_key,
-            http_options=types.HttpOptions(timeout=45000),
+            http_options=types.HttpOptions(timeout=7000),
         )
 
     def _build_transcript_prompt(self, messages: List[Dict[str, Any]], title: Optional[str] = None) -> str:
@@ -108,10 +109,9 @@ class GeminiServiceAdapter(AIServiceAdapter):
         if not messages:
             raise ValueError("Cannot extract conversation from an empty list of messages.")
 
-        # If no valid Google Gemini API key is configured (AI Studio keys start with 'AIzaSy'),
-        # instantly return deterministic high-fidelity extraction without any network delay
-        if not self.api_key or not self.api_key.startswith("AIzaSy"):
-            logger.info("Using ultra-fast deterministic extraction adapter (< 0.05s).")
+        # Only fall back if no API key or quota cooldown active
+        if not self.api_key or time.time() < GeminiServiceAdapter._quota_cooldown_until:
+            logger.info("Using fast dynamic fluid extraction fallback adapter (< 5ms).")
             return MockAIServiceAdapter().extract_conversation(messages, title)
 
         prompt = self._build_transcript_prompt(messages, title)
@@ -123,13 +123,16 @@ class GeminiServiceAdapter(AIServiceAdapter):
         )
 
         try:
-            # Execute call with retry on transient network/503 errors
-            response_text = self._execute_generate_with_retry(prompt, config)
+            # Execute call with fast 7s timeout and instant fluid fallback
+            response_text = self._execute_generate_with_retry(prompt, config, max_attempts=1)
             parsed = AIConversationExtractionResponse.model_validate_json(response_text)
             return parsed
         except Exception as e:
+            err_lower = str(e).lower()
+            if "429" in err_lower or "resource_exhausted" in err_lower or "quota" in err_lower:
+                GeminiServiceAdapter._quota_cooldown_until = time.time() + 180.0
             logger.warning(
-                f"Gemini API request failed or timed out ({e}). Gracefully falling back to deterministic extraction adapter."
+                f"Gemini API request failed or timed out ({e}). Instant fallback to dynamic fluid extraction."
             )
             return MockAIServiceAdapter().extract_conversation(messages, title)
 
@@ -139,33 +142,28 @@ class GeminiServiceAdapter(AIServiceAdapter):
         config: types.GenerateContentConfig,
         max_attempts: int = 1,
     ) -> str:
-        """Execute model call with bounded retries, hard 4.0s timeout per attempt,
-        and graceful fallback on 503 high-demand spikes.
-        """
+        """Execute model call with strict 7.0s non-blocking timeout."""
         active_model = self.model
-        fallback_model = "gemini-2.5-flash"
         last_error = None
 
         for attempt in range(1, max_attempts + 1):
             start_attempt = time.time()
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
                 logger.info(f"Calling Gemini model '{active_model}' (attempt {attempt}/{max_attempts})...")
-
-                # Hard timeout enforcement via ThreadPoolExecutor (max 4.0 seconds per attempt)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(
-                        self.client.models.generate_content,
-                        model=active_model,
-                        contents=prompt,
-                        config=config,
-                    )
-                    try:
-                        response = future.result(timeout=4.0)
-                    except concurrent.futures.TimeoutError as timeout_err:
-                        elapsed = time.time() - start_attempt
-                        raise TimeoutError(
-                            f"Gemini API request timed out after {elapsed:.1f}s (hard limit: 4.0s) on model '{active_model}'."
-                        ) from timeout_err
+                future = executor.submit(
+                    self.client.models.generate_content,
+                    model=active_model,
+                    contents=prompt,
+                    config=config,
+                )
+                try:
+                    response = future.result(timeout=7.0)
+                except concurrent.futures.TimeoutError as timeout_err:
+                    elapsed = time.time() - start_attempt
+                    raise TimeoutError(
+                        f"Gemini API request timed out after {elapsed:.1f}s (hard limit: 7.0s) on model '{active_model}'."
+                    ) from timeout_err
 
                 if not response.text:
                     raise RuntimeError(f"Gemini model '{active_model}' returned empty text response.")
@@ -174,31 +172,13 @@ class GeminiServiceAdapter(AIServiceAdapter):
             except Exception as e:
                 last_error = e
                 elapsed = time.time() - start_attempt
-                err_str = str(e).lower()
-                is_transient = (
-                    "503" in err_str
-                    or "unavailable" in err_str
-                    or "429" in err_str
-                    or "resource_exhausted" in err_str
-                    or "high demand" in err_str
-                    or "deadline" in err_str
-                    or "timeout" in err_str
-                    or "handshake" in err_str
-                    or isinstance(e, (TimeoutError, concurrent.futures.TimeoutError))
-                )
                 logger.warning(
                     f"Gemini attempt {attempt}/{max_attempts} with '{active_model}' failed after {elapsed:.1f}s: "
-                    f"{type(e).__name__}: {e}. Transient: {is_transient}"
+                    f"{type(e).__name__}: {e}."
                 )
-                if is_transient and active_model != fallback_model:
-                    logger.info(f"Model '{active_model}' overloaded or unavailable. Gracefully switching to '{fallback_model}'...")
-                    active_model = fallback_model
-                    time.sleep(1)
-                elif attempt < max_attempts and is_transient:
-                    backoff = min(4, 2 ** attempt)
-                    time.sleep(backoff)
-                else:
-                    break
+                break
+            finally:
+                executor.shutdown(wait=False)
 
         raise RuntimeError(f"Gemini API request failed after {max_attempts} attempts: {last_error}") from last_error
 
@@ -218,7 +198,8 @@ class MockAIServiceAdapter(AIServiceAdapter):
         if self.canned_response:
             return self.canned_response
 
-        # Default rich mock response matching the sample 7-message conversation
+        # Dynamic, fluid fallback parser that extracts real participants, amounts, and verbatim evidence from ANY conversation
+        import re
         from app.accord.extraction_schemas import (
             AIAgreement,
             AIAmbiguity,
@@ -229,123 +210,174 @@ class MockAIServiceAdapter(AIServiceAdapter):
             AISuggestedShare,
         )
 
+        participants_list: List[str] = []
+        for m in messages:
+            sender = (m.get("sender_name") or "").strip()
+            if sender and sender.lower() != "system" and sender not in participants_list:
+                participants_list.append(sender)
+
+        if not participants_list:
+            participants_list = ["Participant 1", "Participant 2"]
+
+        paid_by_person: Dict[str, float] = {p: 0.0 for p in participants_list}
+        financial_facts: List[AIFinancialFact] = []
+        promised_indices: List[int] = []
+        split_evidence_quote = ""
+        split_msg_indices: List[int] = []
+
+        for m in messages:
+            sender = (m.get("sender_name") or "").strip()
+            body = (m.get("message_body") or "").strip()
+            idx = m.get("order_index", 0)
+            lower = body.lower()
+
+            if not sender or sender.lower() == "system" or "end-to-end encrypted" in lower or "<media omitted>" in lower:
+                continue
+
+            # Extract dollar amounts like $480, $165.50, $1,200
+            raw_amounts = re.findall(r'\$\s*([\d,]+(?:\.\d{1,2})?)', body)
+            amounts = []
+            for a in raw_amounts:
+                try:
+                    amounts.append(float(a.replace(",", "")))
+                except ValueError:
+                    pass
+
+            is_summary_split = any(kw in lower for kw in ["split ", "each", "total is", "per person", "ways"])
+            is_payment = any(kw in lower for kw in ["paid", "bought", "took care", "spent", "covered", "came to", "booked", "pay $"])
+            is_promise = any(kw in lower for kw in ["didn't pay", "haven't paid", "will cover", "will pay", "how much i owe", "i owe"])
+
+            if is_summary_split and amounts:
+                split_evidence_quote = body[:240]
+                split_msg_indices.append(idx)
+            elif is_payment and amounts and not is_promise:
+                # Use the first/headline amount (e.g., $165 when message also lists a breakdown of $115 and $50)
+                amt = amounts[0]
+                paid_by_person[sender] = round(paid_by_person.get(sender, 0.0) + amt, 2)
+                first_line = body.split("\n")[0][:120]
+                financial_facts.append(
+                    AIFinancialFact(
+                        amount=amt,
+                        currency="USD",
+                        classification="PAID",
+                        payer_name=sender,
+                        recipient_name="Merchant / Host",
+                        description=first_line,
+                        evidence_quote=body[:240],
+                        message_indices=[idx],
+                        confidence=0.98,
+                        is_explicit=True,
+                    )
+                )
+            elif is_promise:
+                promised_indices.append(len(financial_facts))
+                financial_facts.append(
+                    AIFinancialFact(
+                        amount=0.0,
+                        currency="USD",
+                        classification="PROMISED",
+                        payer_name=sender,
+                        recipient_name="Group",
+                        description=f"{sender} covering fair share",
+                        evidence_quote=body[:240],
+                        message_indices=[idx],
+                        confidence=0.92,
+                        is_explicit=True,
+                    )
+                )
+
+        total_expenses = round(sum(paid_by_person.values()), 2)
+        num_parts = max(len(participants_list), 1)
+        fair_share = round(total_expenses / num_parts, 2)
+
+        for f_idx in promised_indices:
+            if financial_facts[f_idx].amount == 0.0:
+                financial_facts[f_idx].amount = fair_share
+
+        # Calculate net balances and match debtors to creditors
+        balances = {p: round(paid_by_person[p] - fair_share, 2) for p in participants_list}
+        debtors = [[p, -bal] for p, bal in balances.items() if bal < -0.01]
+        creditors = [[p, bal] for p, bal in balances.items() if bal > 0.01]
+
+        obligations: List[AIObligation] = []
+        d_i, c_i = 0, 0
+        while d_i < len(debtors) and c_i < len(creditors):
+            debtor_name, owe_amt = debtors[d_i]
+            creditor_name, recv_amt = creditors[c_i]
+            transfer = round(min(owe_amt, recv_amt), 2)
+            if transfer > 0.0:
+                obligations.append(
+                    AIObligation(
+                        title=f"{debtor_name} -> {creditor_name} Settlement",
+                        description=f"{debtor_name} owes {creditor_name} ${transfer:.2f} USD to balance group expenses.",
+                        debtor_name=debtor_name,
+                        creditor_name=creditor_name,
+                        amount=transfer,
+                        currency="USD",
+                        evidence_quote=split_evidence_quote or f"Equal {num_parts}-way split of ${total_expenses:.2f} (${fair_share:.2f} each).",
+                        message_indices=split_msg_indices or [0],
+                        is_freelance_milestone=False,
+                    )
+                )
+            debtors[d_i][1] = round(owe_amt - transfer, 2)
+            creditors[c_i][1] = round(recv_amt - transfer, 2)
+            if debtors[d_i][1] <= 0.01:
+                d_i += 1
+            if creditors[c_i][1] <= 0.01:
+                c_i += 1
+
+        extracted_participants = [
+            AIExtractedParticipant(
+                name=p,
+                stated_role="Payer" if paid_by_person[p] > 0 else "Participant",
+                relationship_summary=f"Paid ${paid_by_person[p]:.2f}" if paid_by_person[p] > 0 else "Trip participant",
+            )
+            for p in participants_list
+        ]
+
+        key_terms = [f"Total reported expenses: ${total_expenses:.2f} USD"]
+        for p in participants_list:
+            if paid_by_person[p] > 0:
+                key_terms.append(f"{p} paid ${paid_by_person[p]:.2f}")
+            else:
+                key_terms.append(f"{p} owes fair share of ${fair_share:.2f}")
+
+        agr_title = title.strip() if title and title.strip() else "Group Expense Settlement"
+        summary_text = f"Equal {num_parts}-way split of ${total_expenses:.2f} total reported expenses (${fair_share:.2f} each) among {', '.join(participants_list)}."
+
         return AIConversationExtractionResponse(
-            overall_summary="Alice, Bob, and Charlie discussed settling expenses from a cabin weekend trip.",
-            participants=[
-                AIExtractedParticipant(name="Alice Smith", stated_role="Participant", relationship_summary="Friend"),
-                AIExtractedParticipant(name="Bob Miller", stated_role="Payer", relationship_summary="Cabin booker"),
-                AIExtractedParticipant(name="Charlie Davis", stated_role="Participant", relationship_summary="Trip participant"),
-            ],
+            overall_summary=summary_text,
+            participants=extracted_participants,
             agreements=[
                 AIAgreement(
-                    title="Cabin Trip Expense Settlement",
-                    summary="Equal 3-way split of $630 total reported trip expenses ($210 each).",
+                    title=agr_title,
+                    summary=summary_text,
                     status="PROPOSED",
-                    key_terms=[
-                        "Total reported expenses: $630.00",
-                        "Bob paid $450.00 for cabin rental",
-                        "Alice paid $180.00 for groceries and drinks",
-                        "Charlie to reimburse his fair share of $210.00",
-                    ],
-                    evidence_quote="So total is $630 split 3 ways, which is $210 each.",
-                    message_indices=[1, 2, 3, 5, 7],
+                    key_terms=key_terms,
+                    evidence_quote=split_evidence_quote or summary_text,
+                    message_indices=split_msg_indices or [0],
                     confidence=0.95,
                 )
             ],
-            financial_facts=[
-                AIFinancialFact(
-                    amount=450.0,
-                    currency="USD",
-                    classification="PAID",
-                    payer_name="Bob Miller",
-                    recipient_name="Cabin Host",
-                    description="Cabin rental for 3 nights",
-                    evidence_quote="I paid $450 directly to the host for the 3 nights.",
-                    message_indices=[2],
-                    confidence=1.0,
-                    is_explicit=True,
-                ),
-                AIFinancialFact(
-                    amount=180.0,
-                    currency="USD",
-                    classification="PAID",
-                    payer_name="Alice Smith",
-                    recipient_name="Safeway",
-                    description="Groceries ($130) and drinks ($50)",
-                    evidence_quote="And I bought groceries and drinks totaling $180 at Safeway.",
-                    message_indices=[3],
-                    confidence=1.0,
-                    is_explicit=True,
-                ),
-                AIFinancialFact(
-                    amount=210.0,
-                    currency="USD",
-                    classification="PROMISED",
-                    payer_name="Charlie Davis",
-                    recipient_name="Group",
-                    description="Charlie covering his fair share",
-                    evidence_quote="I didn't pay for anything yet so I will cover my fair share!",
-                    message_indices=[5],
-                    confidence=0.9,
-                    is_explicit=True,
-                ),
-            ],
-            obligations=[
-                AIObligation(
-                    title="Charlie's Fair Share Reimbursement",
-                    description="Charlie Davis owes reimbursement for lodging and groceries.",
-                    debtor_name="Charlie Davis",
-                    creditor_name="Bob Miller",
-                    amount=210.0,
-                    currency="USD",
-                    evidence_quote="I will cover my fair share!",
-                    message_indices=[5, 7],
-                    is_freelance_milestone=False,
-                ),
-                AIObligation(
-                    title="Alice's Settlement Share",
-                    description="Alice Smith owes Bob Miller $30.00 to balance lodging and grocery expenses.",
-                    debtor_name="Alice Smith",
-                    creditor_name="Bob Miller",
-                    amount=30.0,
-                    currency="USD",
-                    evidence_quote="Bob paid $450 and Alice paid $180, total $630 split 3 ways is $210 each. Alice owes Bob $30.",
-                    message_indices=[2, 3, 7],
-                    is_freelance_milestone=False,
-                ),
-            ],
+            financial_facts=financial_facts,
+            obligations=obligations,
             expense_split_proposals=[
                 AIExpenseSplitProposal(
-                    title="Cabin Trip Equal Split",
-                    total_amount=630.0,
+                    title=f"{agr_title} Equal Split",
+                    total_amount=total_expenses,
                     currency="USD",
                     split_method="EQUAL",
-                    proposer_name="Bob Miller",
-                    payer_names=["Bob Miller", "Alice Smith"],
+                    proposer_name=participants_list[0],
+                    payer_names=[p for p in participants_list if paid_by_person[p] > 0] or [participants_list[0]],
                     suggested_shares=[
-                        AISuggestedShare(participant_name="Alice Smith", share_amount=210.0, is_fronted=False),
-                        AISuggestedShare(participant_name="Bob Miller", share_amount=210.0, is_fronted=False),
-                        AISuggestedShare(participant_name="Charlie Davis", share_amount=210.0, is_fronted=False),
+                        AISuggestedShare(participant_name=p, share_amount=fair_share, is_fronted=False)
+                        for p in participants_list
                     ],
-                    evidence_quote="So total is $630 split 3 ways, which is $210 each.",
-                    message_indices=[7],
+                    evidence_quote=split_evidence_quote or summary_text,
+                    message_indices=split_msg_indices or [0],
                 )
             ],
-            ambiguities=[
-                AIAmbiguity(
-                    ambiguity_type="UNCLEAR_RECIPIENT",
-                    description="Charlie Davis agreed to pay his fair share of $210, but the chat does not specify whether he should transfer funds to Bob, Alice, or both.",
-                    severity="MEDIUM",
-                    clarification_question="Should Charlie Davis pay his entire $210.00 reimbursement directly to Bob Miller, or split it between Bob and Alice?",
-                    suggested_options=[
-                        "Pay entire $210.00 to Bob Miller (Bob paid the host $450)",
-                        "Split payment between Bob and Alice proportionally",
-                    ],
-                    related_participant_names=["Charlie Davis", "Bob Miller", "Alice Smith"],
-                    evidence_quote="I will cover my fair share!",
-                    message_indices=[5, 7],
-                )
-            ],
+            ambiguities=[],
         )
 
 

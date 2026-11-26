@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: argus-fraud-interceptor
+    name: veritas-unified-platform
     runtime: python
     plan: free
     region: oregon
@@ -8,10 +8,12 @@ services:
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: PAYPAL_CLIENT_ID
-        sync: false
+        value: AQ6YmHpKP41-s19NREp6STen4o9CAWfX3-Uc1I1YwM4X3VhtV_cgrSpam6oveFQOLbO1IOrzRlC8nmro
       - key: PAYPAL_CLIENT_SECRET
         sync: false
       - key: PAYPAL_BASE_URL
         value: https://api-m.sandbox.paypal.com
+      - key: MOCK_PAYPAL
+        value: "false"
       - key: PYTHON_VERSION
         value: 3.11.9

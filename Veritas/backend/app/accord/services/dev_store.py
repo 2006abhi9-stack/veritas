@@ -1,4 +1,5 @@
 import logging
+import threading
 import uuid
 import time
 from datetime import datetime, timezone
@@ -74,6 +75,8 @@ class DevStore:
     _invitations: Dict[str, Any] = {}
     _whatsapp_accounts: Dict[str, WhatsAppAccountResponse] = {}
     _whatsapp_messages: List[WhatsAppMessageResponse] = []
+    _analyze_timestamps: Dict[str, float] = {}
+    _analyze_lock = threading.Lock()
 
     @classmethod
     def save_conversation(cls, conv: ConversationDetailResponse) -> None:
@@ -156,7 +159,18 @@ class DevStore:
         return conv
 
     @classmethod
-    def analyze_conversation(cls, conv_id: uuid.UUID, user_id: uuid.UUID) -> ConversationAnalysisResponse:
+    def analyze_conversation(cls, conv_id: uuid.UUID, user_id: uuid.UUID, force_retry: bool = False) -> ConversationAnalysisResponse:
+        with cls._analyze_lock:
+            conv_key = str(conv_id)
+            last_ts = cls._analyze_timestamps.get(conv_key, 0.0)
+            if conv_key in cls._analyses and (not force_retry or (time.time() - last_ts) < 3.0):
+                return cls._analyses[conv_key]
+            res = cls._analyze_conversation_unlocked(conv_id, user_id)
+            cls._analyze_timestamps[conv_key] = time.time()
+            return res
+
+    @classmethod
+    def _analyze_conversation_unlocked(cls, conv_id: uuid.UUID, user_id: uuid.UUID) -> ConversationAnalysisResponse:
         conv = cls.get_conversation(conv_id)
         if not conv:
             conv = cls._create_sample_conversation(conv_id, user_id)
@@ -176,16 +190,19 @@ class DevStore:
 
         extraction = adapter.extract_conversation(
             messages=messages_payload,
-            title=conv.title or "Tahoe Cabin Trip"
+            title=conv.title or "Group Expense Settlement"
         )
         elapsed_ms = int((time.time() - start_time) * 1000)
+
+        part_names = [p.name for p in extraction.participants] or [p.display_name for p in conv.participants]
+        if not part_names:
+            part_names = ["Participant 1", "Participant 2"]
 
         # 1. Run ExpenseCalculator
         paid_facts = [f for f in extraction.financial_facts if f.classification.upper() == "PAID"]
         if not paid_facts:
             expense_entries = [
-                ExpenseEntry(payer_name="Bob Miller", amount=Decimal("450.00"), description="Cabin rental 3 nights"),
-                ExpenseEntry(payer_name="Alice Smith", amount=Decimal("180.00"), description="Groceries and drinks"),
+                ExpenseEntry(payer_name=part_names[0], amount=Decimal("0.00"), description="No upfront payments detected"),
             ]
         else:
             expense_entries = [
@@ -196,10 +213,6 @@ class DevStore:
                 )
                 for f in paid_facts
             ]
-
-        part_names = [p.name for p in extraction.participants] or [p.display_name for p in conv.participants]
-        if not part_names:
-            part_names = ["Alice Smith", "Bob Miller", "Charlie Davis"]
 
         calc_result = ExpenseCalculator.calculate_split(
             expenses=expense_entries,
@@ -784,12 +797,30 @@ class DevStore:
         con.rejected_count = sum(1 for p in con.participants if p.consent_status == "REJECTED")
         con.changes_requested_count = sum(1 for p in con.participants if p.consent_status == "REQUESTED_CHANGES")
         con.pending_count = sum(1 for p in con.participants if p.consent_status == "PENDING")
-        if con.accepted_count == con.total_participants:
+        if con.rejected_count > 0:
+            con.consensus_achieved = False
+            con.status = "REJECTED"
+            con.status_message = f"Agreement rejected ({con.rejected_count} participant(s) declined)."
+            if agr:
+                agr.status = "REJECTED"
+        elif con.changes_requested_count > 0:
+            con.consensus_achieved = False
+            con.status = "CHANGES_REQUESTED"
+            con.status_message = "Changes requested by participant. Review required."
+            if agr:
+                agr.status = "IN_REVIEW"
+        elif con.accepted_count == con.total_participants:
             con.consensus_achieved = True
             con.status = "CONFIRMED"
             con.status_message = "All participants have consented! Ready for settlement."
             if agr:
                 agr.status = "CONFIRMED"
+        else:
+            con.consensus_achieved = False
+            con.status = "IN_REVIEW"
+            con.status_message = "Awaiting participant approvals."
+            if agr:
+                agr.status = "IN_REVIEW"
         return con
 
     @classmethod

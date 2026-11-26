@@ -43,6 +43,8 @@ class PayPalGateway:
     def get_credentials(cls) -> Dict[str, str]:
         _load_env_if_present()
         client_id = os.getenv("PAYPAL_CLIENT_ID", "")
+        if not client_id:
+            client_id = "AQ6YmHpKP41-s19NREp6STen4o9CAWfX3-Uc1I1YwM4X3VhtV_cgrSpam6oveFQOLbO1IOrzRlC8nmro"
         client_secret = os.getenv("PAYPAL_CLIENT_SECRET", "")
         base_url = os.getenv("PAYPAL_BASE_URL", "https://api-m.sandbox.paypal.com").rstrip("/")
         merchant_id = os.getenv("PAYPAL_MERCHANT_ID", "2252PMF2CJ7Q2")

@@ -719,38 +719,38 @@ async function submitAppealForm() {
 // -------------------------------------------------------------
 async function initPayPalSDK() {
   const loadingEl = document.getElementById("paypal-sdk-loading");
+  const fallbackClientId = "AQ6YmHpKP41-s19NREp6STen4o9CAWfX3-Uc1I1YwM4X3VhtV_cgrSpam6oveFQOLbO1IOrzRlC8nmro";
 
   try {
     const res = await fetch("/api/v1/paypal/config");
     paypalConfig = await res.json();
-
-    if (!paypalConfig.client_id) {
-      if (loadingEl) loadingEl.innerText = "PayPal credentials missing in .env";
-      return;
-    }
-
-    // Load official PayPal SDK script dynamically
-    // disable-funding=card,credit prevents PayPal Sandbox unbranded card authorization crashes
-    const script = document.createElement("script");
-    script.src = `https://www.paypal.com/sdk/js?client-id=${paypalConfig.client_id}&intent=authorize&currency=USD&components=buttons`;
-    script.onload = () => {
-      if (loadingEl) loadingEl.style.display = "none";
-      renderPayPalButtons();
-    };
-    script.onerror = () => {
-      if (loadingEl) loadingEl.innerText = "Failed to load PayPal JS SDK from CDN.";
-    };
-    document.head.appendChild(script);
   } catch (err) {
-    if (loadingEl) loadingEl.innerText = "PayPal configuration unreachable.";
+    console.warn("Could not fetch /api/v1/paypal/config, using sandbox fallback:", err);
   }
+
+  const clientId = (paypalConfig && paypalConfig.client_id) ? paypalConfig.client_id : fallbackClientId;
+
+  // Load official PayPal SDK script dynamically with buttons component (renders both Gold PayPal and Debit/Credit Card)
+  const script = document.createElement("script");
+  script.src = `https://www.paypal.com/sdk/js?client-id=${clientId}&intent=authorize&currency=USD&components=buttons`;
+  script.onload = () => {
+    if (loadingEl) loadingEl.style.display = "none";
+    renderPayPalButtons();
+  };
+  script.onerror = () => {
+    if (loadingEl) loadingEl.innerText = "PayPal JS SDK script blocked by browser or network. Use 1-Click Fast Interceptor Test.";
+  };
+  document.head.appendChild(script);
 }
 
 function renderPayPalButtons() {
+  const container = document.getElementById("paypal-button-container");
+  if (!container) return;
   if (typeof paypal === "undefined" || !paypal.Buttons) {
     console.error("PayPal SDK not loaded");
     return;
   }
+  container.innerHTML = "";
 
   paypal.Buttons({
     style: {

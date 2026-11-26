@@ -2074,8 +2074,8 @@ export const IngestionTestPage: React.FC = () => {
                                                     responseActionType === 'ACCEPTED'
                                                       ? 'Optional comment (e.g. Looks good to me)...'
                                                       : responseActionType === 'REQUESTED_CHANGES'
-                                                      ? 'Describe what needs to change (required)...'
-                                                      : 'State reason for rejection (required)...'
+                                                      ? 'Describe what needs to change (optional)...'
+                                                      : 'State reason for rejection (optional)...'
                                                   }
                                                   className="w-full bg-slate-950 border border-slate-700 text-xs text-slate-200 p-1.5 rounded focus:outline-none focus:border-emerald-500"
                                                 />
@@ -2088,12 +2088,18 @@ export const IngestionTestPage: React.FC = () => {
                                                   </button>
                                                   <button
                                                     onClick={() =>
-                                                      handleParticipantRespond(participant.id, responseActionType, responseComment)
+                                                      handleParticipantRespond(
+                                                        participant.id,
+                                                        responseActionType,
+                                                        responseComment.trim() ||
+                                                          (responseActionType === 'REJECTED'
+                                                            ? 'Participant rejected agreement terms'
+                                                            : responseActionType === 'REQUESTED_CHANGES'
+                                                            ? 'Participant requested revisions'
+                                                            : '')
+                                                      )
                                                     }
-                                                    disabled={
-                                                      submittingResponse ||
-                                                      (responseActionType !== 'ACCEPTED' && !responseComment.trim())
-                                                    }
+                                                    disabled={submittingResponse}
                                                     className={`text-[11px] font-medium px-3 py-1 rounded inline-flex items-center gap-1 ${
                                                       responseActionType === 'ACCEPTED'
                                                         ? 'bg-emerald-600 hover:bg-emerald-500 text-white'

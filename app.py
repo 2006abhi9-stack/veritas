@@ -6,6 +6,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# Load .env file into environment
+root_env = os.path.join(BASE_DIR, ".env")
+if os.path.exists(root_env):
+    try:
+        with open(root_env, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ[k.strip()] = v.strip().strip("'\"")
+    except Exception:
+        pass
+
 veritas_backend = os.path.join(BASE_DIR, "Veritas", "backend")
 backend_app_dir = os.path.join(veritas_backend, "app")
 if os.path.exists(veritas_backend) and veritas_backend not in sys.path:
@@ -15,7 +28,7 @@ if os.path.exists(veritas_backend) and veritas_backend not in sys.path:
 __path__ = [backend_app_dir]
 
 from typing import List, Dict, Any, Optional
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,6 +64,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def add_no_cache_headers_for_ui(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if not path.startswith("/api/") or path.startswith("/api/status"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 # -------------------------------------------------------------
 # 1. CORE VERIFICATION ENDPOINTS (Called by Frontends or Accord)
@@ -217,20 +239,33 @@ def download_postman_environment():
     raise HTTPException(status_code=404, detail="Postman environment file not found")
 
 # -------------------------------------------------------------
-# 7. ATTACH ACCORD & WHATSAPP ROUTERS
+# 7. ATTACH ACCORD, AUTH & WHATSAPP ROUTERS
 # -------------------------------------------------------------
 if os.path.exists(veritas_backend):
     try:
         from app.accord.router import router as accord_router
+        from app.api.v1.auth import router as auth_router
+        from app.api.v1.health import router as health_router
         from app.payments.router import router as payments_router, accord_payments_router
         from app.whatsapp.router import router as whatsapp_router
 
+        # Health & Readiness
+        app.include_router(health_router, prefix="/api/v1")
+
+        # User Authentication (/api/v1/auth/login, /api/v1/auth/register, /api/v1/auth/me)
+        app.include_router(auth_router, prefix="/api/v1")
+
+        # ACCORD Ingestion & Agreement routes
         app.include_router(accord_router, prefix="/api/v1/accord", tags=["ACCORD Agreements"])
         app.include_router(accord_router, prefix="/accord/api", tags=["ACCORD Agreements"])
+
+        # Payments & PayPal routes
         app.include_router(payments_router, prefix="/api/v1", tags=["ACCORD Payments"])
         app.include_router(accord_payments_router, prefix="/api/v1", tags=["ACCORD Payments"])
+
+        # WhatsApp Webhook routes
         app.include_router(whatsapp_router, prefix="/api/v1/whatsapp", tags=["WhatsApp Webhooks"])
-        print("[VERITAS] ACCORD, Payments, and WhatsApp routers loaded successfully.")
+        print("[VERITAS] ACCORD, Auth, Payments, and WhatsApp routers loaded successfully.")
     except Exception as e:
         print(f"[VERITAS] Warning loading ACCORD routers: {e}")
 
